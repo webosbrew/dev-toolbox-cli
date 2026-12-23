@@ -165,32 +165,66 @@ macro_rules! re {
     };
 }
 
+// Presence markers are code-level identifiers that survive minification in
+// real builds, never prose words or bare library names (a UI string such as
+// "Vue TV en direct" or a comment mentioning jQuery must not count).
+//
+// AngularJS 1.x: the `angular.version` object, minified as
+// `{full:"1.8.3",major:1,minor:8,dot:3,codeName:"..."}`. Requiring the
+// `major` sibling keeps an unrelated `"full": "1.2.3"` in JSON from matching.
 re!(
     RE_ANGULARJS,
-    r#"(?:angular\.version|"full"\s*:\s*")\s*[:=]?\s*"?(1\.[0-9]+\.[0-9]+)"#
+    r#"angular\.version\s*[:=]\s*"?(1\.[0-9]+\.[0-9]+)|\bfull["']?\s*:\s*["'](1\.[0-9]+\.[0-9]+)["']\s*,\s*(?://[^\n]*\s*)?["']?major["']?\s*:\s*1\b"#
 );
 re!(
     RE_REACT_BANNER,
     r"@license React v?([0-9]+\.[0-9]+\.[0-9]+)"
 );
+// React: the DOM-node expandos react-dom writes. Verified in react-dom
+// production builds: `_reactRootContainer` in 16.14, 17.0.2, 18.3.1 and 19.0.0;
+// `__reactContainer$`/`__reactFiber$` in 17+; `__reactInternalInstance$` in 16.
 re!(
     RE_REACT_PRESENT,
-    r"React\.createElement|react-dom(?:\.production)?(?:\.min)?\.js|__reactContainer|data-reactroot"
+    r"__reactContainer\$|__reactFiber\$|_reactRootContainer|__reactInternalInstance\$"
+);
+// A script file/`src` named like the react-dom build (matched against names,
+// never against file contents).
+re!(
+    RE_REACT_NAME,
+    r"(?i)(?:^|[/\\])react-dom(?:\.production)?(?:\.min)?\.js(?:[?#]|$)"
 );
 re!(RE_VUE_V2, r"Vue\.js v([0-9]+\.[0-9]+\.[0-9]+)");
 re!(
     RE_VUE_V3,
     r"@vue/(?:runtime|shared|reactivity)[^\n]{0,40}?v([0-9]+\.[0-9]+\.[0-9]+)"
 );
+// Vue: `__vue__` (every Vue 2 build: the root element back-reference),
+// `__v_isRef` (Vue 2.7+ and 3), `__v_isReactive` and `__vccOpts` (Vue 3
+// runtime). All survive minification as property-name strings.
 re!(
     RE_VUE_PRESENT,
-    r"__vue__|createElementVNode|Vue\.createApp|\bVue\b"
+    r"__vue__|__v_isRef|__v_isReactive|__vccOpts"
 );
 re!(
     RE_JQUERY,
     r"jQuery(?: JavaScript Library)? v([0-9]+\.[0-9]+\.[0-9]+)"
 );
-re!(RE_JQUERY_PRESENT, r"jquery|jQuery");
+// jQuery: the `jquery:<version>,constructor:` head of `jQuery.fn` (minified
+// 1.12.4, 2.2.4, 3.0.0 and 3.7.1 all read `n.fn=n.prototype={jquery:m,constructor:n,`).
+re!(
+    RE_JQUERY_PRESENT,
+    r"\bjquery\s*:\s*[\w$]+\s*,\s*constructor\s*:"
+);
+// A script file/`src` named jquery(-3.6.0)(.slim)(.min).js.
+re!(
+    RE_JQUERY_NAME,
+    r"(?i)(?:^|[/\\])jquery(?:[.-](?:[0-9][0-9.]*|slim|min))*\.js(?:[?#]|$)"
+);
+// `<script ... src="...">` in index.html, to match script names against.
+re!(
+    RE_SCRIPT_SRC,
+    r#"(?i)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']"#
+);
 re!(RE_ENACT, r"@enact/|enactVersion|enact_dev|enactMeta");
 // Enyo (the legacy LG/webOS framework Enact descends from): the `enyo.*` API
 // and its bundle/file markers.
@@ -227,7 +261,7 @@ fn detect_frameworks(
 
     let cap_ver = |re: &Regex, hay: &str| -> Option<Version> {
         re.captures(hay)
-            .and_then(|c| c.get(1))
+            .and_then(|c| c.iter().skip(1).flatten().next())
             .and_then(|m| Version::parse(m.as_str()).ok())
     };
 
@@ -240,47 +274,71 @@ fn detect_frameworks(
     }
 
     // Everything else: scan HTML + JS contents for a banner/presence marker.
-    let scan =
-        |kind: FrameworkKind, present: &Regex, version: Option<&Regex>| -> Option<FrameworkInfo> {
-            let mut version_found: Option<Version> = None;
-            let mut present_found = false;
-            for hay in std::iter::once(html).chain(js.iter().map(|(_, c)| c.as_str())) {
-                if let Some(re) = version {
-                    if version_found.is_none() {
-                        version_found = cap_ver(re, hay);
-                    }
-                }
-                if !present_found && present.is_match(hay) {
-                    present_found = true;
-                }
-                if present_found && (version.is_none() || version_found.is_some()) {
-                    break;
+    // Script names: collected JS file names plus `<script src>` values.
+    let script_names: Vec<&str> = js
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .chain(
+            RE_SCRIPT_SRC
+                .captures_iter(html)
+                .filter_map(|c| c.get(1).map(|m| m.as_str())),
+        )
+        .collect();
+    let scan = |kind: FrameworkKind,
+                present: &Regex,
+                name: Option<&Regex>,
+                version: Option<&Regex>|
+     -> Option<FrameworkInfo> {
+        let mut version_found: Option<Version> = None;
+        let mut present_found = name.is_some_and(|re| script_names.iter().any(|n| re.is_match(n)));
+        for hay in std::iter::once(html).chain(js.iter().map(|(_, c)| c.as_str())) {
+            if let Some(re) = version {
+                if version_found.is_none() {
+                    version_found = cap_ver(re, hay);
                 }
             }
-            if present_found || version_found.is_some() {
-                Some(FrameworkInfo::new(kind, version_found))
-            } else {
-                None
+            if !present_found && present.is_match(hay) {
+                present_found = true;
             }
-        };
+            if present_found && (version.is_none() || version_found.is_some()) {
+                break;
+            }
+        }
+        if present_found || version_found.is_some() {
+            Some(FrameworkInfo::new(kind, version_found))
+        } else {
+            None
+        }
+    };
 
     if let Some(f) = scan(
         FrameworkKind::React,
         &RE_REACT_PRESENT,
+        Some(&RE_REACT_NAME),
         Some(&RE_REACT_BANNER),
     ) {
         found.push(f);
     }
-    if let Some(mut vue) = scan(FrameworkKind::Vue, &RE_VUE_PRESENT, Some(&RE_VUE_V2)) {
+    if let Some(mut vue) = scan(FrameworkKind::Vue, &RE_VUE_PRESENT, None, Some(&RE_VUE_V2)) {
         if vue.version.is_none() {
             vue.version = js.iter().find_map(|(_, c)| cap_ver(&RE_VUE_V3, c));
         }
         found.push(vue);
     }
-    if let Some(f) = scan(FrameworkKind::AngularJs, &RE_ANGULARJS, Some(&RE_ANGULARJS)) {
+    if let Some(f) = scan(
+        FrameworkKind::AngularJs,
+        &RE_ANGULARJS,
+        None,
+        Some(&RE_ANGULARJS),
+    ) {
         found.push(f);
     }
-    if let Some(f) = scan(FrameworkKind::Jquery, &RE_JQUERY_PRESENT, Some(&RE_JQUERY)) {
+    if let Some(f) = scan(
+        FrameworkKind::Jquery,
+        &RE_JQUERY_PRESENT,
+        Some(&RE_JQUERY_NAME),
+        Some(&RE_JQUERY),
+    ) {
         found.push(f);
     }
 
@@ -292,7 +350,7 @@ fn detect_frameworks(
     }
 
     // Enyo (best-effort version from `enyo.version = { core: "x.y.z" }`).
-    if let Some(f) = scan(FrameworkKind::Enyo, &RE_ENYO, Some(&RE_ENYO_VER)) {
+    if let Some(f) = scan(FrameworkKind::Enyo, &RE_ENYO, None, Some(&RE_ENYO_VER)) {
         found.push(f);
     }
 
@@ -412,6 +470,150 @@ mod tests {
             detect_frameworks("", &js("import '@enact/core'; enyo.kind({});"), None);
         assert_eq!(primary.unwrap().kind, FrameworkKind::Enact);
         assert!(others.iter().any(|f| f.kind == FrameworkKind::Enyo));
+    }
+
+    // --- presence markers: false positives ---
+
+    fn primary_of(html: &str, js_text: &str) -> FrameworkKind {
+        let files = if js_text.is_empty() {
+            vec![]
+        } else {
+            js(js_text)
+        };
+        detect_frameworks(html, &files, None).0.unwrap().kind
+    }
+
+    #[test]
+    fn french_ui_strings_are_not_vue() {
+        let code = r#"var a={live:'Vue TV en direct',orig:"Vue d’origine",def:"Vue par défaut"};"#;
+        assert_eq!(primary_of("<html></html>", code), FrameworkKind::PlainHtml);
+        assert_eq!(
+            primary_of("<html><body>Vue TV en direct</body></html>", ""),
+            FrameworkKind::PlainHtml
+        );
+    }
+
+    #[test]
+    fn prose_about_jquery_is_not_jquery() {
+        let code = "// ported away from jQuery\nvar msg = 'we no longer use jquery';";
+        assert_eq!(primary_of("<html></html>", code), FrameworkKind::PlainHtml);
+    }
+
+    #[test]
+    fn prose_about_react_dom_file_is_not_react() {
+        let code = "console.log('see react-dom.production.min.js for details');";
+        assert_eq!(primary_of("<html></html>", code), FrameworkKind::PlainHtml);
+        assert_eq!(
+            primary_of("<html><!-- react-dom.production.min.js --></html>", ""),
+            FrameworkKind::PlainHtml
+        );
+    }
+
+    #[test]
+    fn json_full_version_is_not_angularjs() {
+        let code = r#"var pkg = {"full": "1.2.3", "name": "x"};"#;
+        assert_eq!(primary_of("<html></html>", code), FrameworkKind::PlainHtml);
+    }
+
+    // --- presence markers: true positives (verbatim from real builds) ---
+
+    #[test]
+    fn detects_vue3_markers() {
+        // vue@3.5.13 dist/vue.global.prod.js
+        let a = r#"let ev=e=>!!(e&&!0===e.__v_isRef),eb=e=>M(e)?e:null==e?""#;
+        // vue@3.5.13 dist/vue.global.prod.js
+        let b = r#"this._isShallow;if("__v_isReactive"===t)return!r;if("_"#;
+        // vue@3.5.13 dist/vue.global.prod.js
+        let c = r#"if(P(s=e)&&"__vccOpts"in s&&(e=e."#;
+        for code in [a, b, c] {
+            assert_eq!(primary_of("", code), FrameworkKind::Vue, "{code}");
+        }
+    }
+
+    #[test]
+    fn detects_vue2_markers() {
+        // vue@2.7.16 dist/vue.min.js
+        let a = "l,t,e,!1),i(),r&&(r.__vue__=null),n.$el&&(n.$el.__vu";
+        // vue@2.7.16 dist/vue.min.js (2.7+ only; 2.6.14 has no __v_isRef)
+        let b = "p(t,e){return e&&e.__v_isRef?e.value:e}function ";
+        assert_eq!(primary_of("", a), FrameworkKind::Vue);
+        assert_eq!(primary_of("", b), FrameworkKind::Vue);
+    }
+
+    #[test]
+    fn detects_react_dom_expandos() {
+        // react-dom@18.3.1 bundled and minified with esbuild
+        let r18 = r#"Wt="__reactProps$"+it,We="__reactContainer$"+it,Lu="__reactEvents$"+it"#;
+        // react-dom@16.14.0 bundled and minified with esbuild
+        let r16 = r#"ng(36).slice(2),Re="__reactInternalInstance$"+Li,dr="__reactEve"#;
+        // react-dom@16.14.0 umd/react-dom.production.min.js
+        let r16b = "){var f=c._reactRootContainer;if(f){var";
+        for code in [r18, r16, r16b] {
+            assert_eq!(primary_of("", code), FrameworkKind::React, "{code}");
+        }
+    }
+
+    #[test]
+    fn detects_react_by_script_name() {
+        let files = vec![("react-dom.production.min.js".to_string(), String::new())];
+        let (p, _, _) = detect_frameworks("", &files, None);
+        assert_eq!(p.unwrap().kind, FrameworkKind::React);
+        let (p, _, _) = detect_frameworks(
+            r#"<script src="lib/react-dom.production.min.js"></script>"#,
+            &[],
+            None,
+        );
+        assert_eq!(p.unwrap().kind, FrameworkKind::React);
+    }
+
+    #[test]
+    fn detects_jquery_fn_marker_in_real_builds() {
+        // jquery@1.12.4, jquery@2.2.4 dist/jquery.min.js
+        let v1 = "e()};n.fn=n.prototype={jquery:m,constructor:n,selector:";
+        // jquery@3.0.0 dist/jquery.min.js
+        let v3 = "};r.fn=r.prototype={jquery:q,constructor:r,length:0,toArr";
+        // jquery@3.7.1 dist/jquery.min.js
+        let v37 = "ce.fn=ce.prototype={jquery:t,constructor:ce,length:0,toAr";
+        for code in [v1, v3, v37] {
+            assert_eq!(primary_of("", code), FrameworkKind::Jquery, "{code}");
+        }
+    }
+
+    #[test]
+    fn detects_jquery_by_banner_and_name() {
+        let f = primary_of("", "/*! jQuery v3.6.0 | (c) OpenJS Foundation */");
+        assert_eq!(f, FrameworkKind::Jquery);
+        for name in ["jquery.min.js", "jquery-3.6.0.min.js", "jquery.slim.min.js"] {
+            let files = vec![(name.to_string(), String::new())];
+            let (p, _, _) = detect_frameworks("", &files, None);
+            assert_eq!(p.unwrap().kind, FrameworkKind::Jquery, "{name}");
+        }
+        let (p, _, _) = detect_frameworks(
+            r#"<script src="js/jquery-1.12.4.min.js"></script>"#,
+            &[],
+            None,
+        );
+        assert_eq!(p.unwrap().kind, FrameworkKind::Jquery);
+        // Not a jQuery build: only the name prefix resembles it.
+        let files = vec![("myjquery-notes.js".to_string(), String::new())];
+        assert_eq!(
+            detect_frameworks("", &files, None).0.unwrap().kind,
+            FrameworkKind::PlainHtml
+        );
+    }
+
+    #[test]
+    fn detects_angularjs_version_object() {
+        // angular@1.8.3 angular.min.js
+        let v18 = r#"Pe={full:"1.8.3",major:1,minor:8,dot:3,codeName:"ultimate-farewell"}"#;
+        // angular@1.2.32 angular.min.js
+        let v12 = r#"full:"1.2.32",major:1,minor:2,"#;
+        for (code, ver) in [(v18, "1.8.3"), (v12, "1.2.32")] {
+            let (p, _, _) = detect_frameworks("", &js(code), None);
+            let f = p.unwrap();
+            assert_eq!(f.kind, FrameworkKind::AngularJs, "{code}");
+            assert_eq!(f.version, Some(Version::parse(ver).unwrap()));
+        }
     }
 
     // --- HTML signals (tl DOM) ---
